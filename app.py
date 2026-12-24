@@ -12,6 +12,8 @@ for k, v in [
     ('locked_entry', None),
     ('locked_sl', None),
     ('locked_target', None),
+    ('atm_history', []),
+    ('atm_history_strike', None),
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -50,6 +52,22 @@ def parse_pct(val):
         return float(str(val).replace("%", "").replace("+", "").strip())
     except Exception:
         return 0.0
+
+
+def safe_oi_pct(mkt):
+    oi = float(mkt.get('oi', 0) or 0)
+    prev = float(mkt.get('prev_oi', 0) or 0)
+    raw_pct = mkt.get('p_change')
+    if raw_pct is not None and float(raw_pct) != 0.0:
+        pct = float(raw_pct)
+    elif prev > 0:
+        pct = ((oi - prev) / prev) * 100.0
+    else:
+        pct = 0.0
+
+    flagged = abs(pct) > 300.0
+    clamped = max(-300.0, min(300.0, pct))
+    return round(clamped, 1), flagged, int(oi)
 
 
 def get_trading_signal(df, spot_price):
@@ -92,19 +110,6 @@ def pick_quote(quote_data, keys):
     return None
 
 
-def fetch_option_candles(headers, inst_key, today_date):
-    if not inst_key:
-        return []
-    try:
-        url = f"https://api.upstox.com/v2/historical-candle/{inst_key}/minute/5/{today_date}"
-        res = requests.get(url, headers=headers, timeout=8).json()
-        if res.get('status') == 'success':
-            return res.get('data', {}).get('candles', [])
-    except Exception:
-        pass
-    return []
-
-
 @st.cache_data(ttl=3)
 def fetch_complete_market_data(token):
     headers = {'Accept': 'application/json', 'Authorization': f'Bearer {token}'}
@@ -134,8 +139,8 @@ def fetch_complete_market_data(token):
         nearest_expiry = expiries[0] if expiries else None
 
         atm_strike = round(spot_price / 50) * 50
-        atm_ce = {"strike": atm_strike, "ltp": 0.0, "oi": 0, "pct": 0.0, "vol": 0, "bid": 0, "key": None}
-        atm_pe = {"strike": atm_strike, "ltp": 0.0, "oi": 0, "pct": 0.0, "vol": 0, "bid": 0, "key": None}
+        atm_ce = {"strike": atm_strike, "ltp": 0.0, "oi": 0, "pct": 0.0, "flag": False, "vol": 0, "bid": 0}
+        atm_pe = {"strike": atm_strike, "ltp": 0.0, "oi": 0, "pct": 0.0, "flag": False, "vol": 0, "bid": 0}
 
         call_pct_map, put_pct_map = {}, {}
         call_oi_map, put_oi_map = {}, {}
@@ -151,53 +156,44 @@ def fetch_complete_market_data(token):
                     c_oi = c_vol = c_bid = 0
                     p_oi = p_vol = p_bid = 0
                     c_pct = p_pct = 0.0
+                    c_flag = p_flag = False
 
                     c_opts = item.get('call_options', {}) or {}
                     c_mkt = c_opts.get('market_data', {}) or {}
                     if c_mkt:
-                        c_oi = c_mkt.get('oi', 0) or 0
-                        c_vol = c_mkt.get('volume', 0) or 0
-                        c_bid = c_mkt.get('bid_qty', 0) or 0
+                        c_vol = int(c_mkt.get('volume', 0) or 0)
+                        c_bid = int(c_mkt.get('bid_qty', 0) or 0)
+                        c_pct, c_flag, c_oi = safe_oi_pct(c_mkt)
                         call_oi_map[strike] = c_oi
-                        c_pct = c_mkt.get('p_change', 0.0)
-                        if not c_pct:
-                            prev = c_mkt.get('prev_oi', 0) or 0
-                            if prev > 0:
-                                c_pct = ((c_oi - prev) / prev) * 100
-                        call_pct_map[strike] = round(float(c_pct or 0.0), 1)
+                        call_pct_map[strike] = c_pct
 
                     p_opts = item.get('put_options', {}) or {}
                     p_mkt = p_opts.get('market_data', {}) or {}
                     if p_mkt:
-                        p_oi = p_mkt.get('oi', 0) or 0
-                        p_vol = p_mkt.get('volume', 0) or 0
-                        p_bid = p_mkt.get('bid_qty', 0) or 0
+                        p_vol = int(p_mkt.get('volume', 0) or 0)
+                        p_bid = int(p_mkt.get('bid_qty', 0) or 0)
+                        p_pct, p_flag, p_oi = safe_oi_pct(p_mkt)
                         put_oi_map[strike] = p_oi
-                        p_pct = p_mkt.get('p_change', 0.0)
-                        if not p_pct:
-                            prev = p_mkt.get('prev_oi', 0) or 0
-                            if prev > 0:
-                                p_pct = ((p_oi - prev) / prev) * 100
-                        put_pct_map[strike] = round(float(p_pct or 0.0), 1)
+                        put_pct_map[strike] = p_pct
 
                     if strike == atm_strike:
                         atm_ce = {
                             "strike": strike,
                             "ltp": float(c_mkt.get('ltp', 0.0) or 0.0),
                             "oi": c_oi,
-                            "pct": call_pct_map.get(strike, 0.0),
+                            "pct": c_pct,
+                            "flag": c_flag,
                             "vol": c_vol,
                             "bid": c_bid,
-                            "key": c_opts.get('instrument_key'),
                         }
                         atm_pe = {
                             "strike": strike,
                             "ltp": float(p_mkt.get('ltp', 0.0) or 0.0),
                             "oi": p_oi,
-                            "pct": put_pct_map.get(strike, 0.0),
+                            "pct": p_pct,
+                            "flag": p_flag,
                             "vol": p_vol,
                             "bid": p_bid,
-                            "key": p_opts.get('instrument_key'),
                         }
 
                     table_data.append({
@@ -212,9 +208,6 @@ def fetch_complete_market_data(token):
                         "Put Bid Qty": p_bid,
                     })
 
-        atm_ce_candles = fetch_option_candles(headers, atm_ce["key"], today_date)
-        atm_pe_candles = fetch_option_candles(headers, atm_pe["key"], today_date)
-
         top_calls = sorted(call_pct_map.items(), key=lambda x: x[1], reverse=True)[:5]
         top_puts = sorted(put_pct_map.items(), key=lambda x: x[1], reverse=True)[:5]
         max_call_wall = max(call_oi_map, key=call_oi_map.get) if call_oi_map else spot_price + 100
@@ -227,8 +220,6 @@ def fetch_complete_market_data(token):
             "atm_strike": atm_strike,
             "atm_ce": atm_ce,
             "atm_pe": atm_pe,
-            "atm_ce_candles": atm_ce_candles,
-            "atm_pe_candles": atm_pe_candles,
             "top_calls": top_calls,
             "top_puts": top_puts,
             "max_call_wall": max_call_wall,
@@ -258,6 +249,22 @@ if active_token:
         put_wall = data['max_put_wall']
         df = data['table_df']
 
+        # Reset live ATM history if strike shifted
+        if st.session_state.atm_history_strike != atm_strike:
+            st.session_state.atm_history = []
+            st.session_state.atm_history_strike = atm_strike
+
+        now_label = datetime.now().strftime("%H:%M:%S")
+        hist = st.session_state.atm_history
+        if not hist or hist[-1]["time"] != now_label:
+            hist.append({
+                "time": now_label,
+                "ce": atm_ce["ltp"],
+                "pe": atm_pe["ltp"],
+                "diff": round(atm_ce["ltp"] - atm_pe["ltp"], 2),
+            })
+            st.session_state.atm_history = hist[-60:]
+
         pivot_level = (call_wall + put_wall) / 2
         tot_call_pct = sum(v for _, v in top_calls)
         tot_put_pct = sum(v for _, v in top_puts)
@@ -286,31 +293,30 @@ if active_token:
         a3.metric(f"{atm_strike} PE LTP", f"₹{atm_pe['ltp']:.2f}", delta=f"OI {atm_pe['pct']:+.1f}%")
         a4.metric(f"{atm_strike} PE Bid Qty", f"{atm_pe['bid']:,}", delta=f"Vol {atm_pe['vol']:,}")
 
-        # ATM CE vs PE 5-Min Chart
-        ce_c = data['atm_ce_candles']
-        pe_c = data['atm_pe_candles']
-        if ce_c and pe_c:
-            ce_recent = ce_c[:30][::-1]
-            pe_recent = pe_c[:30][::-1]
+        ce_pe_diff = round(atm_ce['ltp'] - atm_pe['ltp'], 2)
+        st.caption(
+            f"CE - PE Spread: **₹{ce_pe_diff:+.2f}** | "
+            f"CE OI: {atm_ce['oi']:,} | PE OI: {atm_pe['oi']:,}"
+        )
+        if atm_ce['flag'] or atm_pe['flag']:
+            st.warning("⚠️ Extreme OI % detected (>300%) — clamped to ±300% for signal stability. Check raw OI.")
+
+        # Live Session ATM CE vs PE Momentum Chart
+        hist_df = pd.DataFrame(st.session_state.atm_history)
+        if len(hist_df) >= 2:
             atm_fig = go.Figure()
             atm_fig.add_trace(go.Scatter(
-                x=[c[0] for c in ce_recent],
-                y=[c[4] for c in ce_recent],
-                mode="lines+markers",
-                name=f"{atm_strike} CE (5M)",
+                x=hist_df["time"], y=hist_df["ce"],
+                mode="lines+markers", name=f"{atm_strike} CE LTP",
                 line=dict(color="#00e676", width=2)
             ))
             atm_fig.add_trace(go.Scatter(
-                x=[c[0] for c in pe_recent],
-                y=[c[4] for c in pe_recent],
-                mode="lines+markers",
-                name=f"{atm_strike} PE (5M)",
+                x=hist_df["time"], y=hist_df["pe"],
+                mode="lines+markers", name=f"{atm_strike} PE LTP",
                 line=dict(color="#ff5252", width=2)
             ))
-            atm_fig.update_layout(height=300, template="plotly_dark", title=f"ATM {atm_strike} CE vs PE Momentum")
+            atm_fig.update_layout(height=300, template="plotly_dark", title=f"Live ATM {atm_strike} CE vs PE Momentum (Session)")
             st.plotly_chart(atm_fig, use_container_width=True)
-        else:
-            st.caption("ATM CE/PE 5-min option candle history abhi API se nahi aayi; upar ke LTP/OI/Bid metrics live hain.")
 
         st.markdown("---")
         st.subheader("🔥 Top 5 Live OI Spikes (Calls vs Puts)")
@@ -381,3 +387,4 @@ if active_token:
         st.rerun()
 else:
     st.info("👈 Left Sidebar mein apna Upstox Access Token paste karke Connect karein.")
+    
